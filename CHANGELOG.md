@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+
+## 0.10.0
 - Chat attachments. The composer can attach images and other files (picker, drag-and-drop, paste). Files upload over
   HTTP, then the prompt names them; Hearth maps each one to an ACP `image` / `audio` block when the agent advertised
   that capability, otherwise an embedded `resource` (`embeddedContext`) or a `resource_link`. History shows images
