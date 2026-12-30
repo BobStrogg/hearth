@@ -110,3 +110,48 @@ test("existing markdown still renders around a table", () => {
   assert.match(html, /<table>/);
   assert.match(html, /<ul><li>item<\/li><\/ul>/);
 });
+
+test("UNC path inside a table code span keeps both leading backslashes", () => {
+  const html = md("| Path |\n| --- |\n| `\\\\server\\share` |");
+  assert.match(html, /<td><code>\\\\server\\share<\/code><\/td>/);
+  assert.doesNotMatch(html, /<code>\\server\\share<\/code>/);
+});
+
+test("backslash pairs stay in cell text; only \\| is unescaped as a pipe", () => {
+  const html = md("| Expr | Val |\n| --- | --- |\n| a \\\\| 1 |\n| c \\| d | 2 |");
+  assert.match(html, /<td>a \\\\|<\/td><td>1<\/td>/);
+  assert.match(html, /<td>c \| d<\/td><td>2<\/td>/);
+});
+
+test("tilde-fenced table examples stay literal", () => {
+  const html = md("~~~markdown\n| A | B |\n| --- | --- |\n| 1 | 2 |\n~~~");
+  assert.match(html, /<pre><code>\| A \| B \|\n\| --- \| --- \|\n\| 1 \| 2 \|<\/code><\/pre>/);
+  assert.doesNotMatch(html, /<table>/);
+});
+
+test("indented backtick-fenced table examples stay literal", () => {
+  const html = md("   ```\n| A | B |\n| --- | --- |\n| 1 | 2 |\n   ```");
+  assert.match(html, /<pre><code>\| A \| B \|\n\| --- \| --- \|\n\| 1 \| 2 \|<\/code><\/pre>/);
+  assert.doesNotMatch(html, /<table>/);
+});
+
+test("a fence immediately after a table ends the table", () => {
+  const html = md("| A | B |\n| --- | --- |\n| 1 | 2 |\n~~~\n| x | y |\n~~~");
+  assert.match(html, /<td>1<\/td><td>2<\/td>/);
+  assert.match(html, /<pre><code>\| x \| y \|<\/code><\/pre>/);
+  assert.equal((html.match(/<table>/g) || []).length, 1);
+});
+
+test("a rule and following pipe text after a table are not swallowed", () => {
+  const html = md("| A | B |\n| --- | --- |\n| 1 | 2 |\n---\nNext steps: build | test | deploy");
+  assert.match(html, /<td>1<\/td><td>2<\/td>/);
+  assert.match(html, /<p>---<\/p>/);
+  assert.match(html, /<p>Next steps: build \| test \| deploy<\/p>/);
+  assert.doesNotMatch(html, /<td>Next steps:/);
+});
+
+test("a + list item immediately after a table is not swallowed", () => {
+  const html = md("| A | B |\n| --- | --- |\n| 1 | 2 |\n+ keep | this | text");
+  assert.match(html, /<td>1<\/td><td>2<\/td>/);
+  assert.match(html, /<ul><li>keep \| this \| text<\/li><\/ul>/);
+});

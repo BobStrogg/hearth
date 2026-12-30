@@ -27,7 +27,7 @@
     for (let n = 0; n < 4 && s.includes("\u0001"); n++) s = s.replace(/\u0001(\d+)\u0001/g, (_, i) => keep[+i]);
     return s;
   }
-  // Unescaped | present? Escaped \| and \\ stay in the cell text.
+  // Unescaped | present? \\ pairs and \| stay out of the separator scan.
   const hasPipe = (line) => {
     for (let i = 0; i < line.length; i++) {
       if (line[i] === "\\") { i++; continue; }
@@ -44,7 +44,9 @@
     }
     const cells = []; let cur = "";
     for (let i = 0; i < s.length; i++) {
-      if (s[i] === "\\" && i + 1 < s.length && (s[i + 1] === "|" || s[i + 1] === "\\")) { cur += s[i + 1]; i++; continue; }
+      // Keep \\ pairs in cell text so code spans such as `\\server\share` stay intact; unescape only \|.
+      if (s[i] === "\\" && i + 1 < s.length && s[i + 1] === "\\") { cur += "\\\\"; i++; continue; }
+      if (s[i] === "\\" && i + 1 < s.length && s[i + 1] === "|") { cur += "|"; i++; continue; }
       if (s[i] === "|") { cells.push(cur.trim()); cur = ""; continue; }
       cur += s[i];
     }
@@ -55,7 +57,19 @@
   const alignOf = (c) => { const l = c.startsWith(":"), r = c.endsWith(":"); return l && r ? "c" : r ? "r" : ""; };
   const isDelimRow = (line) => { if (!hasPipe(line)) return false; const cells = splitRow(line); return cells.length > 0 && cells.every(isDelimCell); };
   const isTableStart = (lines, i) => i + 1 < lines.length && hasPipe(lines[i]) && isDelimRow(lines[i + 1]) && splitRow(lines[i]).length === splitRow(lines[i + 1]).length;
-  const interrupts = (line) => /^```/.test(line) || /^(#{1,4})\s+/.test(line) || /^\s*[-*]\s+/.test(line) || /^\s*\d+\.\s+/.test(line) || /^>\s?/.test(line);
+  // CommonMark fences: ``` or ~~~, up to 3 leading spaces; closer uses the same marker and is at least as long.
+  function fenceOpen(line) {
+    const m = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) return null;
+    if (m[2][0] === "`" && m[3].includes("`")) return null;
+    return { marker: m[2][0], len: m[2].length };
+  }
+  const fenceClose = (line, open) => {
+    const m = /^( {0,3})(`{3,}|~{3,})[ \t]*$/.exec(line);
+    return !!(m && m[2][0] === open.marker && m[2].length >= open.len);
+  };
+  const isThematicBreak = (line) => /^( {0,3})([-*_])(?:[ \t]*\2){2,}[ \t]*$/.test(line);
+  const interrupts = (line) => !!fenceOpen(line) || isThematicBreak(line) || /^(#{1,4})\s+/.test(line) || /^\s*[-*+]\s+/.test(line) || /^\s*\d+\.\s+/.test(line) || /^>\s?/.test(line);
   window.renderMarkdown = function (src, opts) {
     const out = []; const lines = src.replace(/\u0001/g, "").split("\n"); let i = 0; let list = null;
     const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
@@ -63,10 +77,10 @@
     const cell = (raw, tag, align) => `<${tag}${align ? ` class="ta-${align}"` : ""}>${il(esc(raw))}</${tag}>`;
     while (i < lines.length) {
       const l = lines[i];
-      const fence = /^```(\S*)/.exec(l);
+      const fence = fenceOpen(l);
       if (fence) {
         closeList(); const buf = []; i++;
-        while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
+        while (i < lines.length && !fenceClose(lines[i], fence)) buf.push(lines[i++]);
         i++; out.push(`<pre><code>${esc(buf.join("\n"))}</code></pre>`); continue;
       }
       if (isTableStart(lines, i)) {
@@ -86,7 +100,7 @@
       const e = esc(l);
       let m;
       if ((m = /^(#{1,4})\s+(.*)/.exec(e))) { closeList(); out.push(`<h${m[1].length + 2}>${il(m[2])}</h${m[1].length + 2}>`); }
-      else if ((m = /^\s*[-*]\s+(.*)/.exec(e))) { if (list !== "ul") { closeList(); out.push("<ul>"); list = "ul"; } out.push(`<li>${il(m[1])}</li>`); }
+      else if ((m = /^\s*[-*+]\s+(.*)/.exec(e))) { if (list !== "ul") { closeList(); out.push("<ul>"); list = "ul"; } out.push(`<li>${il(m[1])}</li>`); }
       else if ((m = /^\s*\d+\.\s+(.*)/.exec(e))) { if (list !== "ol") { closeList(); out.push("<ol>"); list = "ol"; } out.push(`<li>${il(m[1])}</li>`); }
       else if (/^&gt;\s?/.test(e)) { closeList(); out.push(`<blockquote>${il(e.replace(/^&gt;\s?/, ""))}</blockquote>`); }
       else if (!e.trim()) { closeList(); }
