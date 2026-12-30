@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+
+## 0.10.1
 - Chat markdown now renders GitHub-Flavored pipe tables as HTML tables, with column alignment, inline formatting
   inside cells, and horizontal scrolling so wide tables stay inside the message on a phone.
 
