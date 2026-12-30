@@ -12,6 +12,7 @@ import { PromptQueue, QueueError, type QueueView } from "./queue.js";
 import type { AgentPids } from "./orphans.js";
 import { noteBlocked, noteOpen, responsibleProgram } from "./privacy.js";
 import { newTurns, type ReplayTurn } from "./history-sync.js";
+import { materializePrompt, promptTitle, type PromptCaps } from "./attachments.js";
 
 export type LiveEvent =
   | { type: "entry"; entry: TranscriptEntry }
@@ -166,7 +167,7 @@ export class LiveSession {
    * idle (a turn ended for any reason, including Stop; the agent restarted; Hearth started; the periodic check) the
    * next queued prompt runs by itself. After an error the queue pauses and retries by itself with backoff.
    */
-  submit(content: acp.ContentBlock[]): { queued: boolean } {
+  submit(content: unknown[]): { queued: boolean } {
     if (!Array.isArray(content) || !content.length) throw new QueueError("empty prompt");
     if (this.turnActive) { this.queue.add(content); return { queued: true }; }
     void this.runTurn(content);
@@ -229,7 +230,7 @@ export class LiveSession {
     this.turnActive = true; // before the queue update goes out, so no client sees "idle with a queue"
     void this.runTurn(this.queue.shift()!.content as acp.ContentBlock[]);
   }
-  private async runTurn(content: acp.ContentBlock[]) {
+  private async runTurn(content: unknown[]) {
     this.turnActive = true; this.userCancelled = false;
     let stop: string | undefined, err: string | undefined;
     try { stop = (await this.prompt(content)).stopReason; this.emit({ type: "prompt_done", stopReason: stop }); }
@@ -569,18 +570,20 @@ export class LiveSession {
   }
   private newlyCreated = false;
 
-  async prompt(content: acp.ContentBlock[]) {
+  async prompt(content: unknown[]) {
     await this.ensureRunning();
     if (this.prompting) throw new Error("agent is busy; cancel first");
     this.flushSync(); // history added outside Hearth goes before this turn
     this.prompting = true; this.dropIdleReplay = false; this.phase = "prompt"; this.setState("running");
     try {
       const child = this.child;
-      const r = await this.conn!.prompt({ sessionId: this.meta.agentSessionId!, prompt: content }).catch((e) => this.explain(e, child));
+      const caps = (this.caps?.agentCapabilities?.promptCapabilities ?? {}) as PromptCaps;
+      const prompt = materializePrompt(content, caps, this.store.dir(this.meta.owner, this.meta.id)) as acp.ContentBlock[];
+      const r = await this.conn!.prompt({ sessionId: this.meta.agentSessionId!, prompt }).catch((e) => this.explain(e, child));
       this.quickFails = 0; // it answered: not crash-looping
       if (this.meta.title === "New session") {
-        const t = content.find((c) => c.type === "text") as { text?: string } | undefined;
-        if (t?.text) { this.meta.title = t.text.slice(0, 60); }
+        const title = promptTitle(content);
+        if (title) this.meta.title = title;
       }
       return r;
     } finally { this.prompting = false; if (this.phase === "prompt") this.phase = "idle"; if (this.alive) this.setState("idle"); }

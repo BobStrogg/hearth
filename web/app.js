@@ -451,14 +451,22 @@ class Chat {
     this.top = h("div", { class: "histtop", hidden: true }); this.firstSeq = null; this.hasMore = false; this.loadingOlder = false;
     this.permBox = h("div", { class: "perms" });
     this.input = h("textarea", { rows: 1, placeholder: "Message the agent…", "aria-label": "Message", oninput: () => this.grow(),
-      onkeydown: (e) => { if (e.key === "Enter" && !e.shiftKey && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); this.send(); } } });
+      onkeydown: (e) => { if (e.key === "Enter" && !e.shiftKey && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); this.send(); } },
+      onpaste: (e) => this.onPaste(e) });
     this.sendBtn = h("button", { class: "primary", onclick: () => { Speech.unlock(); this.send(); } }, "Send");
     this.stopBtn = h("button", { class: "danger", hidden: true, onclick: () => { Speech.stop(); Dictation.cancel(); this.ws?.send(JSON.stringify({ type: "cancel" })); } }, "Stop");
     this.micBtn = h("button", { class: "mic", type: "button", hidden: true, "aria-label": "Talk", title: "Talk (dictate a message)", "aria-pressed": "false",
       onclick: () => { Speech.unlock(); Dictation.toggle(this); } }, ico("mic"));
+    this.fileIn = h("input", { type: "file", multiple: true, hidden: true, onchange: () => { const files = [...this.fileIn.files]; this.fileIn.value = ""; this.addFiles(files); } });
+    this.attachBtn = h("button", { class: "attach", type: "button", "aria-label": "Attach files", title: "Attach images or files",
+      onclick: () => this.fileIn.click() }, ico("clip"));
+    this.attBox = h("div", { class: "atts", hidden: true }); this.atts = [];
     this.ctl = h("div", { class: "ctl", hidden: true }); this.options = [];
     this.qBox = h("div", { class: "queue", hidden: true }); this.queue = { items: [], paused: false, reason: null, max: 10 }; this.qEdit = null; this.busy = false;
-    $("#view").replaceChildren(h("div", { class: "chat" }, this.log, this.permBox, h("div", { class: "composer-wrap" }, this.qBox, this.ctl, h("div", { class: "composer" }, this.input, this.micBtn, this.stopBtn, this.sendBtn))));
+    const wrap = h("div", { class: "composer-wrap" }, this.qBox, this.ctl, this.attBox, h("div", { class: "composer" }, this.attachBtn, this.input, this.micBtn, this.stopBtn, this.sendBtn, this.fileIn));
+    const chatEl = h("div", { class: "chat" }, this.log, this.permBox, wrap);
+    this.bindDrop(chatEl);
+    $("#view").replaceChildren(chatEl);
     Voice.refresh().then(() => { if (!this.closed) { this.micBtn.hidden = !Voice.inputMode(); this.renderCtl(); } });
     this.onVis = () => { if (document.visibilityState === "visible" && (!this.ws || this.ws.readyState > 1)) this.connect(); this.sendVis(); };
     document.addEventListener("visibilitychange", this.onVis);
@@ -509,7 +517,7 @@ class Chat {
       this.retryTimer = setTimeout(() => this.connect(), Math.min(1000 * 2 ** this.retry++, 15000));
     };
   }
-  close() { if (Dictation.chat === this) Dictation.cancel(); Speech.stop(); this.closed = true; clearTimeout(this.retryTimer); document.removeEventListener("visibilitychange", this.onVis); removeEventListener("focus", this.onVis); removeEventListener("blur", this.onVis); this.ws?.close(); }
+  close() { if (Dictation.chat === this) Dictation.cancel(); Speech.stop(); this.clearAtts(); this.closed = true; clearTimeout(this.retryTimer); document.removeEventListener("visibilitychange", this.onVis); removeEventListener("focus", this.onVis); removeEventListener("blur", this.onVis); this.ws?.close(); }
   /** Tell the server whether you're looking at this session (it skips notifications for it while you are). */
   sendVis(force) {
     const v = document.visibilityState === "visible" && (typeof document.hasFocus !== "function" || document.hasFocus());
@@ -523,22 +531,78 @@ class Chat {
     this.renderQueue();
   }
   send() {
-    const text = this.input.value.trim(); if (!text) return;
+    const text = this.input.value.trim();
+    const ready = this.atts.filter((a) => a.status === "ready" && a.id);
+    if (!text && !ready.length) return;
+    if (this.atts.some((a) => a.status === "uploading")) return this.note("Wait for the attachments to finish uploading.", "err");
+    if (this.atts.some((a) => a.status === "error")) return this.note("Remove the attachments that failed to upload, then send again.", "err");
     if (this.ws?.readyState !== 1) {
       // Not connected (Hearth restarting after an update, network drop): never drop the message silently. It stays
       // in the box and goes as soon as the connection is back.
-      this.pendingSend = text;
+      this.pendingSend = true;
       if (!this.waitNote?.isConnected) { this.waitNote = h("div", { class: "note" }, "Not connected to this computer. Reconnecting… your message will be sent as soon as it's back."); this.log.append(this.waitNote); this.toEnd?.(); }
       this.retry = 0; this.connect();
       return;
     }
     Speech.stop(); if (Dictation.on && Dictation.chat === this) Dictation.cancel();
     if (this.busy && this.queue.items.length >= this.queue.max) return this.note(`The queue is full (${this.queue.max} prompts). Wait for the agent, or remove a queued prompt.`, "err");
-    this.ws.send(JSON.stringify({ type: "prompt", content: [{ type: "text", text }] }));
-    this.lastSent = this.busy ? null : text; // a direct send: given back if the agent can't start
+    const total = ready.reduce((n, a) => n + (a.size || 0), 0);
+    if (total > ATT_TOTAL) return this.note(`Attachments can total at most ${Math.round(ATT_TOTAL / (1024 * 1024))} MB per message.`, "err");
+    const content = text ? [{ type: "text", text }] : [];
+    this.ws.send(JSON.stringify({ type: "prompt", content, attachments: ready.map((a) => a.id) }));
+    this.lastSent = { text, atts: ready.map((a) => ({ ...a })) }; // restored if the server rejects the prompt
     if (this.state === "stopped" || this.state === "offline") this.starting(true); // immediate feedback; the server confirms
-    this.input.value = ""; this.grow();
+    this.input.value = ""; this.grow(); this.clearAtts();
   }
+  bindDrop(el) {
+    const stop = (e) => { e.preventDefault(); e.stopPropagation(); };
+    el.addEventListener("dragenter", (e) => { if (![...e.dataTransfer?.types || []].includes("Files")) return; stop(e); el.classList.add("dropping"); });
+    el.addEventListener("dragover", (e) => { if (![...e.dataTransfer?.types || []].includes("Files")) return; stop(e); e.dataTransfer.dropEffect = "copy"; el.classList.add("dropping"); });
+    el.addEventListener("dragleave", (e) => { if (e.target === el) el.classList.remove("dropping"); });
+    el.addEventListener("drop", (e) => { stop(e); el.classList.remove("dropping"); this.addFiles([...(e.dataTransfer?.files || [])]); });
+  }
+  onPaste(e) {
+    const files = [...(e.clipboardData?.files || [])];
+    if (!files.length) {
+      for (const it of e.clipboardData?.items || []) if (it.kind === "file") { const f = it.getAsFile(); if (f) files.push(f); }
+    }
+    if (!files.length) return;
+    e.preventDefault(); this.addFiles(files);
+  }
+  async addFiles(files) {
+    for (const file of files) {
+      if (this.atts.length >= ATT_MAX) { this.note(`At most ${ATT_MAX} attachments per message.`, "err"); break; }
+      const image = /^image\//i.test(file.type) || /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(file.name);
+      const max = image ? ATT_IMG : ATT_FILE;
+      if (file.size > max) { this.note(`${file.name || "file"} is too large (max ${Math.round(max / (1024 * 1024))} MB).`, "err"); continue; }
+      if (!file.size) { this.note(`${file.name || "file"} is empty.`, "err"); continue; }
+      const item = { local: Math.random().toString(36).slice(2), name: file.name || (image ? "image.png" : "file"), size: file.size, mime: file.type, status: "uploading",
+        preview: image ? URL.createObjectURL(file) : null };
+      this.atts.push(item); this.renderAtts();
+      try {
+        const r = await fetch(`/api/sessions/${this.id}/attachments?name=${encodeURIComponent(item.name)}`, { method: "POST", credentials: "same-origin",
+          headers: { "x-hearth-csrf": "1", "content-type": file.type || "application/octet-stream" }, body: file });
+        const j = await r.json().catch(() => ({}));
+        if (r.status === 423) { showLock(); throw new Error("locked"); }
+        if (!r.ok) throw new Error(j.error || r.statusText || `HTTP ${r.status}`);
+        item.id = j.id; item.status = "ready"; item.kind = j.kind; item.mime = j.mimeType || item.mime; item.name = j.name || item.name;
+      } catch (e) { item.status = "error"; item.error = e.message; this.note(e.message, "err"); }
+      this.renderAtts();
+    }
+  }
+  renderAtts() {
+    this.attBox.hidden = !this.atts.length;
+    this.attBox.replaceChildren(...this.atts.map((a) => h("div", { class: `att ${a.status}` },
+      a.preview ? h("img", { src: a.preview, alt: a.name }) : h("span", { class: "att-ico" }, ico(a.kind === "image" ? "image" : "file")),
+      h("span", { class: "att-name" }, a.name), h("span", { class: "att-size muted" }, a.status === "uploading" ? "Uploading…" : a.status === "error" ? (a.error || "Failed") : fmtSize(a.size)),
+      h("button", { type: "button", class: "att-x", "aria-label": `Remove ${a.name}`, onclick: () => this.removeAtt(a.local) }, ico("x")))));
+  }
+  removeAtt(local) {
+    const i = this.atts.findIndex((a) => a.local === local); if (i < 0) return;
+    const [a] = this.atts.splice(i, 1); if (a.preview?.startsWith("blob:")) URL.revokeObjectURL(a.preview); this.renderAtts();
+    if (a.id) fetch(`/api/sessions/${this.id}/attachments/${a.id}`, { method: "DELETE", credentials: "same-origin", headers: { "x-hearth-csrf": "1" } }).catch(() => {});
+  }
+  clearAtts() { for (const a of this.atts) if (a.preview?.startsWith("blob:")) URL.revokeObjectURL(a.preview); this.atts = []; this.renderAtts(); }
   /** "Starting the agent…" while it is spawned and its session reloaded (can take a while), so a send never looks ignored. */
   starting(on) {
     if (on) {
@@ -679,16 +743,16 @@ class Chat {
       m.items.forEach((e) => this.entry(e)); this.replaying = false;
     }
     else if (m.type === "history") return this.prependOlder(m);
-    else if (m.type === "entry") this.entry(m.entry);
+    else if (m.type === "entry") { this.entry(m.entry); if (m.entry?.dir === "out" && m.entry?.msg?.method === "session/prompt") this.lastSent = null; }
     else if (m.type === "state") { setHeader(m.title, { back: true, menu: true, status: m.state }); this.status(m.state); this.title = m.title; }
     else if (m.type === "settings") { this.options = m.options || []; this.renderCtl(); if (!$("#sheet").hidden && this.settingsOpen) this.openSettings(); }
     else if (m.type === "permission") this.addPerm(m);
     else if (m.type === "queue") {
       this.queue = { items: m.items || [], paused: !!m.paused, reason: m.reason ?? null, max: m.max || 10 }; this.renderQueue();
       // the first queue update comes after the replay and state on (re)connect: send what was typed while offline
-      if (this.pendingSend && this.ws?.readyState === 1) { this.pendingSend = null; this.waitNote?.remove(); this.waitNote = null; if (this.input.value.trim()) this.send(); }
+      if (this.pendingSend && this.ws?.readyState === 1) { this.pendingSend = null; this.waitNote?.remove(); this.waitNote = null; if (this.input.value.trim() || this.atts.some((a) => a.status === "ready")) this.send(); }
     }
-    else if (m.type === "queued") { /* shown by the queue update */ }
+    else if (m.type === "queued") { this.lastSent = null; /* shown by the queue update */ }
     else if (m.type === "agent_starting") this.starting(true);
     else if (m.type === "agent_ready") this.starting(false);
     else if (m.type === "permission_resolved") { this.perms.get(m.id)?.remove(); this.perms.delete(m.id); }
@@ -700,7 +764,14 @@ class Chat {
     else if (m.type === "error") {
       this.starting(false);
       // the agent couldn't start, so that message never reached it: put it back in the box instead of losing it
-      if (/^couldn't start the agent/.test(m.message) && this.lastSent && !this.input.value.trim()) { this.input.value = this.lastSent; this.grow(); m = { ...m, message: `${m.message} (your message is back in the box)` }; }
+      if (this.lastSent && !this.input.value.trim() && !this.atts.length) {
+        this.input.value = this.lastSent.text || ""; this.grow();
+        if (this.lastSent.atts?.length) {
+          this.atts = this.lastSent.atts.map((a) => ({ ...a, preview: a.kind === "image" && a.id ? `/api/sessions/${this.id}/attachments/${a.id}` : null }));
+          this.renderAtts();
+        }
+        m = { ...m, message: `${m.message} (your message is back in the box)` };
+      }
       this.lastSent = null;
       this.note(/auth/i.test(m.message) ? `${m.message}. Sign in to this agent once on the computer itself (for example run "claude" then /login, or "grok login").` : m.message, "err"); }
     if (atBottom || initial) this.toEnd();
@@ -782,8 +853,15 @@ class Chat {
     if (e.dir === "out" && msg.method === "session/prompt") {
       this.cur = null; this.turnEls = [];
       const blocks = msg.params.prompt || [];
-      const el = h("div", { class: "msg user" }, blocks.map((c) => c.text ?? "").join(""));
-      for (const c of blocks) { const im = imageOf(c); if (im) el.append(this.figure(im) ?? h("div", {}, `[image: ${im.alt}]`)); }
+      const el = h("div", { class: "msg user" }, blocks.map((c) => c.type === "text" || c.text ? (c.text ?? "") : "").join(""));
+      for (const c of blocks) {
+        const im = imageOf(c);
+        if (im) el.append(this.figure(im) ?? h("div", {}, `[image: ${im.alt}]`));
+        else { const f = fileOf(c); if (f) el.append(fileChip(this.id, f)); }
+        const fb = hearthAtt(c)?.fallback;
+        if (fb === "image") el.append(h("div", { class: "muted small" }, "Sent as a file (this agent doesn't accept images)."));
+        else if (fb === "audio") el.append(h("div", { class: "muted small" }, "Sent as a file (this agent doesn't accept audio)."));
+      }
       this.log.append(el); this.watch(el);
     } else if (e.dir === "in" && msg.method === "session/update") this.update(msg.params.update);
     else if (e.dir === "sys") {
@@ -813,7 +891,10 @@ class Chat {
           if (f) { this.cur.seg = null; this.cur.el.append(f); this.watch(f); if (this.stick) this.toEnd(); }
           else this.addText(`\n[image: ${im.alt}]\n`);
         } else if (c.type === "text") this.addText(c.text ?? "");
-        else if (c.type === "resource_link") this.addText(` [${c.name || c.uri}]`);
+        else if (c.type === "resource_link" || c.type === "resource" || c.type === "audio") {
+          const f = fileOf(c); if (f) { this.cur.seg = null; this.cur.el.append(fileChip(this.id, f)); }
+          else if (c.type === "resource_link") this.addText(` [${c.name || c.uri}]`);
+        }
         break;
       }
       case "agent_thought_chunk": {
@@ -974,15 +1055,48 @@ function localizeStamps(text) {
     return d.toLocaleString([], { ...(today ? {} : { month: "short", day: "numeric" }), hour: "numeric", minute: "2-digit", second: "2-digit" });
   });
 }
+const ATT_MAX = 10, ATT_IMG = 10 * 1024 * 1024, ATT_FILE = 16 * 1024 * 1024, ATT_TOTAL = 24 * 1024 * 1024;
+function hearthAtt(c) {
+  const h0 = c?._meta?.hearth || c?.resource?._meta?.hearth;
+  return h0 && typeof h0 === "object" && h0.attachmentId ? h0 : null;
+}
 /** An ACP content block as an image: `image` (base64 data and/or uri), `resource_link` / embedded `resource` with an image mimeType. */
 function imageOf(c) {
   if (!c || typeof c !== "object") return null;
-  if (c.type === "image" && (c.data || c.uri)) return { mime: c.mimeType, data: c.data, uri: c.uri, alt: c.uri ? baseName(c.uri) : "image", width: c.width, height: c.height };
-  if (c.type === "resource_link" && c.uri && (/^image\//i.test(c.mimeType || "") || (!c.mimeType && IMG_EXT.test(String(c.uri).split(/[?#]/)[0]))))
-    return { mime: c.mimeType, uri: c.uri, alt: c.title || c.name || baseName(c.uri) };
+  const ha = hearthAtt(c);
+  if (c.type === "image" && (c.data || c.uri || ha)) return { mime: c.mimeType, data: c.data, uri: c.uri, attachId: ha?.attachmentId, alt: ha?.name || (c.uri ? baseName(c.uri) : "image"), width: c.width, height: c.height };
+  if (c.type === "resource_link" && (c.uri || ha) && (/^image\//i.test(c.mimeType || "") || (!c.mimeType && IMG_EXT.test(String(c.uri || "").split(/[?#]/)[0]))))
+    return { mime: c.mimeType, uri: c.uri, attachId: ha?.attachmentId, alt: c.title || c.name || ha?.name || baseName(c.uri) };
   const r = c.type === "resource" ? c.resource : null;
-  if (r && /^image\//i.test(r.mimeType || "") && (r.blob || r.uri)) return { mime: r.mimeType, data: r.blob, uri: r.blob ? undefined : r.uri, alt: baseName(r.uri) };
+  if (r && /^image\//i.test(r.mimeType || "") && (r.blob || r.uri || ha)) return { mime: r.mimeType, data: r.blob, uri: r.blob ? undefined : r.uri, attachId: ha?.attachmentId, alt: ha?.name || baseName(r.uri) };
   return null;
+}
+/** Non-image attachment in a prompt or agent message: a named file the user can open or save. */
+function fileOf(c) {
+  if (!c || typeof c !== "object" || imageOf(c)) return null;
+  const ha = hearthAtt(c);
+  if (c.type === "resource_link" && (c.uri || ha)) return { name: c.title || c.name || ha?.name || baseName(c.uri), size: c.size ?? ha?.size, mime: c.mimeType, uri: c.uri, attachId: ha?.attachmentId };
+  if (c.type === "resource" && c.resource) return { name: ha?.name || baseName(c.resource.uri), size: ha?.size, mime: c.resource.mimeType, uri: c.resource.uri, attachId: ha?.attachmentId, data: c.resource.blob, text: c.resource.text };
+  if (c.type === "audio") return { name: ha?.name || "audio", size: ha?.size, mime: c.mimeType, attachId: ha?.attachmentId, data: c.data };
+  return null;
+}
+function fileHref(id, f) {
+  if (f.attachId) return `/api/sessions/${id}/attachments/${f.attachId}`;
+  if (f.uri) return imageSrc(id, f.uri);
+  return null;
+}
+function fileChip(id, f) {
+  const href = fileHref(id, f);
+  const label = [f.name || "file", f.size != null ? fmtSize(f.size) : ""].filter(Boolean).join(" · ");
+  const kids = [ico("file"), " ", label];
+  if (href) return h("a", { class: "filechip", href, download: f.name || "file", target: "_blank", rel: "noopener noreferrer" }, ...kids);
+  if (f.data) return h("button", { type: "button", class: "filechip", onclick: () => {
+    const mime = f.mime || "application/octet-stream"; const bin = atob(String(f.data).replace(/\s/g, ""));
+    const a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([a], { type: mime })); const el = h("a", { href: url, download: f.name || "file" }); document.body.append(el); el.click(); el.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } }, ...kids);
+  return h("span", { class: "filechip" }, ...kids);
 }
 const imgKey = (im) => im.data ? `d:${im.data.length}:${im.data.slice(0, 64)}:${im.data.slice(-64)}` : `u:${im.uri}`;
 /** Image-looking objects inside a tool's rawOutput (e.g. MCP results: { content: [{ type: "image", data, mimeType }] }). */
@@ -995,6 +1109,7 @@ function findImages(v, depth = 0, out = []) {
 /** JSON.stringify replacer: don't dump base64 blobs into tool cards. */
 function squash(k, v) { return typeof v === "string" && v.length > 300 && /^[A-Za-z0-9+/=\r\n]+$/.test(v.slice(0, 300)) ? `<${v.length} chars of base64>` : v; }
 function blockSrc(id, im) {
+  if (im.attachId) return `/api/sessions/${id}/attachments/${im.attachId}`;
   if (im.data) {
     const mime = String(im.mime || "").toLowerCase().replace("image/jpg", "image/jpeg");
     if (!IMG_MIME[mime] || typeof im.data !== "string") return null;

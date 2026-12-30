@@ -97,7 +97,8 @@ serve((conn) => ({
       while (!existsSyncM(`${gate}.go`)) await new Promise((r) => setTimeout(r, 20));
       rmSync(`${gate}.waiting`, { force: true }); rmSync(`${gate}.go`, { force: true });
     }
-    return { protocolVersion: acp.PROTOCOL_VERSION, agentCapabilities: { loadSession: LOAD, sessionCapabilities: { ...(LIST ? { list: {} } : {}), ...(RESUME ? { resume: {} } : {}) } }, authMethods: [], agentInfo: { name: "mock-agent", version: "1" } };
+    const promptCapabilities = { image: process.env.MOCK_IMAGE === "1", audio: process.env.MOCK_AUDIO === "1", embeddedContext: process.env.MOCK_EMBED === "1" };
+    return { protocolVersion: acp.PROTOCOL_VERSION, agentCapabilities: { loadSession: LOAD, promptCapabilities, sessionCapabilities: { ...(LIST ? { list: {} } : {}), ...(RESUME ? { resume: {} } : {}) } }, authMethods: [], agentInfo: { name: "mock-agent", version: "1" } };
   },
   async newSession({ cwd }) { const id = `mock-${++n}-${process.pid}`; const st = fresh(cwd); sessions.set(id, st);
     const legacy = { modes: { currentModeId: "code", availableModes: [{ id: "code", name: "Code" }, { id: "ask", name: "Ask" }] }, models: { currentModelId: "lm-a", availableModels: [{ modelId: "lm-a", name: "Alpha" }, { modelId: "lm-b", name: "Beta" }] } };
@@ -145,6 +146,8 @@ serve((conn) => ({
     const s = sessions.get(sessionId); s.cancelled = false;
     const text = prompt.map((c) => c.text ?? "").join(" ");
     const say = (t) => fanout(conn, { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: t } } });
+    const extra = prompt.filter((c) => c.type !== "text").map((c) => c.type === "resource" ? `resource:${c.resource?.mimeType || "?"}` : c.type === "resource_link" ? `link:${c.name || "?"}` : `${c.type}:${c.mimeType || "?"}`);
+    if (extra.length) await say(`got ${extra.join(",")} `);
     if (text.includes("whoami")) await say(`model=${CONFIG ? s.model : s.legacyModel} mode=${CONFIG ? s.mode : s.legacyMode} effort=${s.effort} web=${s.web} `);
     if (text.includes("pushcfg")) { s.mode = "ask"; await conn.sessionUpdate({ sessionId, update: { sessionUpdate: "config_option_update", configOptions: cfg(s) } }); }
     if (text.includes("pushmode")) { s.legacyMode = "ask"; await conn.sessionUpdate({ sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "ask" } }); }
