@@ -546,9 +546,11 @@ class Chat {
     }
     Speech.stop(); if (Dictation.on && Dictation.chat === this) Dictation.cancel();
     if (this.busy && this.queue.items.length >= this.queue.max) return this.note(`The queue is full (${this.queue.max} prompts). Wait for the agent, or remove a queued prompt.`, "err");
+    const total = ready.reduce((n, a) => n + (a.size || 0), 0);
+    if (total > ATT_TOTAL) return this.note(`Attachments can total at most ${Math.round(ATT_TOTAL / (1024 * 1024))} MB per message.`, "err");
     const content = text ? [{ type: "text", text }] : [];
     this.ws.send(JSON.stringify({ type: "prompt", content, attachments: ready.map((a) => a.id) }));
-    this.lastSent = this.busy ? null : { text, atts: ready.map((a) => ({ ...a })) }; // a direct send: given back if the agent can't start
+    this.lastSent = { text, atts: ready.map((a) => ({ ...a })) }; // restored if the server rejects the prompt
     if (this.state === "stopped" || this.state === "offline") this.starting(true); // immediate feedback; the server confirms
     this.input.value = ""; this.grow(); this.clearAtts();
   }
@@ -598,6 +600,7 @@ class Chat {
   removeAtt(local) {
     const i = this.atts.findIndex((a) => a.local === local); if (i < 0) return;
     const [a] = this.atts.splice(i, 1); if (a.preview?.startsWith("blob:")) URL.revokeObjectURL(a.preview); this.renderAtts();
+    if (a.id) fetch(`/api/sessions/${this.id}/attachments/${a.id}`, { method: "DELETE", credentials: "same-origin", headers: { "x-hearth-csrf": "1" } }).catch(() => {});
   }
   clearAtts() { for (const a of this.atts) if (a.preview?.startsWith("blob:")) URL.revokeObjectURL(a.preview); this.atts = []; this.renderAtts(); }
   /** "Starting the agent…" while it is spawned and its session reloaded (can take a while), so a send never looks ignored. */
@@ -740,7 +743,7 @@ class Chat {
       m.items.forEach((e) => this.entry(e)); this.replaying = false;
     }
     else if (m.type === "history") return this.prependOlder(m);
-    else if (m.type === "entry") this.entry(m.entry);
+    else if (m.type === "entry") { this.entry(m.entry); if (m.entry?.dir === "out" && m.entry?.msg?.method === "session/prompt") this.lastSent = null; }
     else if (m.type === "state") { setHeader(m.title, { back: true, menu: true, status: m.state }); this.status(m.state); this.title = m.title; }
     else if (m.type === "settings") { this.options = m.options || []; this.renderCtl(); if (!$("#sheet").hidden && this.settingsOpen) this.openSettings(); }
     else if (m.type === "permission") this.addPerm(m);
@@ -749,7 +752,7 @@ class Chat {
       // the first queue update comes after the replay and state on (re)connect: send what was typed while offline
       if (this.pendingSend && this.ws?.readyState === 1) { this.pendingSend = null; this.waitNote?.remove(); this.waitNote = null; if (this.input.value.trim() || this.atts.some((a) => a.status === "ready")) this.send(); }
     }
-    else if (m.type === "queued") { /* shown by the queue update */ }
+    else if (m.type === "queued") { this.lastSent = null; /* shown by the queue update */ }
     else if (m.type === "agent_starting") this.starting(true);
     else if (m.type === "agent_ready") this.starting(false);
     else if (m.type === "permission_resolved") { this.perms.get(m.id)?.remove(); this.perms.delete(m.id); }
@@ -761,7 +764,7 @@ class Chat {
     else if (m.type === "error") {
       this.starting(false);
       // the agent couldn't start, so that message never reached it: put it back in the box instead of losing it
-      if (/^couldn't start the agent/.test(m.message) && this.lastSent && !this.input.value.trim() && !this.atts.length) {
+      if (this.lastSent && !this.input.value.trim() && !this.atts.length) {
         this.input.value = this.lastSent.text || ""; this.grow();
         if (this.lastSent.atts?.length) {
           this.atts = this.lastSent.atts.map((a) => ({ ...a, preview: a.kind === "image" && a.id ? `/api/sessions/${this.id}/attachments/${a.id}` : null }));
@@ -1052,7 +1055,7 @@ function localizeStamps(text) {
     return d.toLocaleString([], { ...(today ? {} : { month: "short", day: "numeric" }), hour: "numeric", minute: "2-digit", second: "2-digit" });
   });
 }
-const ATT_MAX = 10, ATT_IMG = 10 * 1024 * 1024, ATT_FILE = 16 * 1024 * 1024;
+const ATT_MAX = 10, ATT_IMG = 10 * 1024 * 1024, ATT_FILE = 16 * 1024 * 1024, ATT_TOTAL = 24 * 1024 * 1024;
 function hearthAtt(c) {
   const h0 = c?._meta?.hearth || c?.resource?._meta?.hearth;
   return h0 && typeof h0 === "object" && h0.attachmentId ? h0 : null;

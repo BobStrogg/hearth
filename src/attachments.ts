@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -11,13 +11,15 @@ export const MAX_TOTAL_BYTES = 24 * 1024 * 1024;
 /** Stored files for one session (history keeps them so resource links still open). */
 export const MAX_STORED_FILES = 80;
 export const MAX_STORED_BYTES = 80 * 1024 * 1024;
+/** Unsent uploads older than this are dropped so discarded drafts don't fill the quota. */
+export const PENDING_TTL_MS = 60 * 60 * 1000;
 
 export class AttachError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
 export type AttachKind = "image" | "audio" | "text" | "file";
-export interface StoredAttachment { id: string; name: string; mimeType: string; size: number; kind: AttachKind }
+export interface StoredAttachment { id: string; name: string; mimeType: string; size: number; kind: AttachKind; pending?: boolean; at?: string }
 export interface AttachRef extends StoredAttachment { type: "_hearth_attachment" }
 export interface PromptCaps { image?: boolean; audio?: boolean; embeddedContext?: boolean }
 
@@ -100,6 +102,40 @@ function classify(name: string, buf: Buffer, hinted?: string): { mimeType: strin
 function metaPath(dir: string, id: string) { return join(dir, `${id}.json`); }
 function dataPath(dir: string, id: string) { return join(dir, id); }
 
+function readMeta(dir: string, id: string): StoredAttachment {
+  const mp = metaPath(dir, id);
+  if (!existsSync(mp)) throw new AttachError(404, "that attachment is gone");
+  let meta: StoredAttachment;
+  try { meta = JSON.parse(readFileSync(mp, "utf8")) as StoredAttachment; } catch { throw new AttachError(404, "that attachment is gone"); }
+  if (meta.id !== id) throw new AttachError(404, "that attachment is gone");
+  return meta;
+}
+
+function writeMeta(dir: string, meta: StoredAttachment) {
+  writeFileSync(metaPath(dir, meta.id) + ".tmp", JSON.stringify(meta), { mode: 0o600 });
+  renameSync(metaPath(dir, meta.id) + ".tmp", metaPath(dir, meta.id));
+}
+
+function dropAttachment(dir: string, id: string) {
+  rmSync(dataPath(dir, id), { force: true });
+  rmSync(metaPath(dir, id), { force: true });
+}
+
+/** Drop unsent uploads that were discarded or left past PENDING_TTL_MS. */
+export function reclaimPending(sessionDir: string, now = Date.now()) {
+  const dir = attachmentsDir(sessionDir);
+  if (!existsSync(dir)) return;
+  for (const n of readdirSync(dir)) {
+    if (!n.endsWith(".json")) continue;
+    try {
+      const meta = JSON.parse(readFileSync(join(dir, n), "utf8")) as StoredAttachment;
+      if (!meta.pending || !meta.id) continue;
+      const at = Date.parse(meta.at ?? "") || 0;
+      if (now - at >= PENDING_TTL_MS) dropAttachment(dir, meta.id);
+    } catch { /* skip */ }
+  }
+}
+
 function storedUsage(dir: string): { files: number; bytes: number } {
   if (!existsSync(dir)) return { files: 0, bytes: 0 };
   let files = 0, bytes = 0;
@@ -111,16 +147,31 @@ function storedUsage(dir: string): { files: number; bytes: number } {
   return { files, bytes };
 }
 
-export function loadAttachment(sessionDir: string, id: string): { meta: StoredAttachment; data: Buffer; path: string } {
+export function loadAttachmentMeta(sessionDir: string, id: string): StoredAttachment {
   if (!ID_RE.test(id)) throw new AttachError(400, "bad attachment id");
+  return readMeta(attachmentsDir(sessionDir), id);
+}
+
+export function loadAttachment(sessionDir: string, id: string): { meta: StoredAttachment; data: Buffer; path: string } {
+  const meta = loadAttachmentMeta(sessionDir, id);
+  const dp = dataPath(attachmentsDir(sessionDir), id);
+  if (!existsSync(dp)) throw new AttachError(404, "that attachment is gone");
+  return { meta, data: readFileSync(dp), path: dp };
+}
+
+export function markAttachmentUsed(sessionDir: string, id: string) {
   const dir = attachmentsDir(sessionDir);
-  const mp = metaPath(dir, id), dp = dataPath(dir, id);
-  if (!existsSync(mp) || !existsSync(dp)) throw new AttachError(404, "that attachment is gone");
-  let meta: StoredAttachment;
-  try { meta = JSON.parse(readFileSync(mp, "utf8")) as StoredAttachment; } catch { throw new AttachError(404, "that attachment is gone"); }
-  if (meta.id !== id) throw new AttachError(404, "that attachment is gone");
-  const data = readFileSync(dp);
-  return { meta, data, path: dp };
+  const meta = readMeta(dir, id);
+  if (!meta.pending) return meta;
+  meta.pending = false;
+  writeMeta(dir, meta);
+  return meta;
+}
+
+export function deletePendingAttachment(sessionDir: string, id: string) {
+  const meta = loadAttachmentMeta(sessionDir, id);
+  if (!meta.pending) throw new AttachError(409, "that attachment was already sent");
+  dropAttachment(attachmentsDir(sessionDir), id);
 }
 
 export function saveAttachment(sessionDir: string, name: string, buf: Buffer, hintedMime?: string): StoredAttachment {
@@ -129,17 +180,17 @@ export function saveAttachment(sessionDir: string, name: string, buf: Buffer, hi
   const { mimeType, kind } = classify(safe, buf, hintedMime);
   const max = kind === "image" ? MAX_IMAGE_BYTES : MAX_FILE_BYTES;
   if (buf.length > max) throw new AttachError(413, kind === "image" ? `images can be at most ${mb(MAX_IMAGE_BYTES)}` : `files can be at most ${mb(MAX_FILE_BYTES)}`);
+  reclaimPending(sessionDir);
   const dir = attachmentsDir(sessionDir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const used = storedUsage(dir);
   if (used.files >= MAX_STORED_FILES) throw new AttachError(413, `this session already has ${MAX_STORED_FILES} attachments`);
   if (used.bytes + buf.length > MAX_STORED_BYTES) throw new AttachError(413, `this session's attachments would exceed ${mb(MAX_STORED_BYTES)}`);
   const id = randomUUID();
-  const meta: StoredAttachment = { id, name: safe, mimeType, size: buf.length, kind };
+  const meta: StoredAttachment = { id, name: safe, mimeType, size: buf.length, kind, pending: true, at: new Date().toISOString() };
   writeFileSync(dataPath(dir, id) + ".tmp", buf, { mode: 0o600 });
   renameSync(dataPath(dir, id) + ".tmp", dataPath(dir, id));
-  writeFileSync(metaPath(dir, id) + ".tmp", JSON.stringify(meta), { mode: 0o600 });
-  renameSync(metaPath(dir, id) + ".tmp", metaPath(dir, id));
+  writeMeta(dir, meta);
   return meta;
 }
 
@@ -174,11 +225,20 @@ export function clientPromptBlocks(msg: { text?: unknown; content?: unknown; att
   }
   const ids = msg.attachments == null ? [] : msg.attachments;
   if (!Array.isArray(ids)) throw new AttachError(400, "attachments must be a list of ids");
+  const inline = blocks.filter((c) => asObj(c)?.type !== "text").length;
+  if (ids.length + inline > MAX_ATTACHMENTS) throw new AttachError(400, `at most ${MAX_ATTACHMENTS} attachments per message`);
   for (const id of ids) {
-    const { meta } = loadAttachment(sessionDir, String(id));
+    const meta = loadAttachmentMeta(sessionDir, String(id));
     blocks.push({ type: "_hearth_attachment", ...meta } satisfies AttachRef);
   }
   return checkPrompt(blocks);
+}
+
+export function markPromptAttachmentsUsed(content: unknown[], sessionDir: string) {
+  for (const c of content) {
+    const o = asObj(c);
+    if (o?.type === "_hearth_attachment" && typeof o.id === "string") markAttachmentUsed(sessionDir, o.id);
+  }
 }
 
 function inlineToRef(c: Record<string, unknown>, sessionDir: string): AttachRef {

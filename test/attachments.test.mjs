@@ -1,13 +1,14 @@
 // Chat attachments: validation, ACP content-block mapping, capability fallbacks, upload/serve, history rendering.
 import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { deflateSync } from "node:zlib";
 import WebSocket from "ws";
 import { Hearth, configFromEnv } from "../dist/server.js";
-import { AttachError, MAX_ATTACHMENTS, MAX_IMAGE_BYTES, checkPrompt, clientPromptBlocks, materializePrompt, saveAttachment } from "../dist/attachments.js";
+import { AttachError, MAX_ATTACHMENTS, MAX_IMAGE_BYTES, checkPrompt, clientPromptBlocks, deletePendingAttachment, loadAttachmentMeta, materializePrompt, saveAttachment } from "../dist/attachments.js";
 
 const CHROME = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find((p) => p && existsSync(p));
 const MOCK = new URL("./mock-agent.mjs", import.meta.url).pathname;
@@ -69,6 +70,11 @@ test("clientPromptBlocks accepts text, attachment ids and inline images; rejects
   assert.equal(inline[0].type, "_hearth_attachment"); assert.equal(inline[0].kind, "image");
   assert.throws(() => clientPromptBlocks({ text: "  " }, dir), /message or an attachment/);
   assert.throws(() => checkPrompt(Array.from({ length: MAX_ATTACHMENTS + 1 }, (_, i) => ({ type: "_hearth_attachment", id: String(i), size: 1 }))), /at most/);
+  assert.throws(() => clientPromptBlocks({ attachments: Array.from({ length: MAX_ATTACHMENTS + 1 }, () => img.id) }, dir), /at most/);
+  const pending = saveAttachment(dir, "draft.txt", Buffer.from("draft"));
+  assert.equal(loadAttachmentMeta(dir, pending.id).pending, true);
+  deletePendingAttachment(dir, pending.id);
+  assert.throws(() => loadAttachmentMeta(dir, pending.id), /gone/);
 });
 
 let h, base, root, cwd, browser;
@@ -171,6 +177,47 @@ test("upload validation: csrf, empty, oversized, bad ids, other session", async 
   const err2 = await s.until((m) => m.type === "error" && m !== err);
   assert.match(err2.message, /message or an attachment/);
   s.close();
+
+  const del = await fetch(`${base}/api/sessions/${sid}/attachments/${up.json.id}`, { method: "DELETE", headers: { origin: base, "x-hearth-csrf": "1" } });
+  assert.equal(del.status, 200);
+  assert.equal((await fetch(`${base}/api/sessions/${sid}/attachments/${up.json.id}`)).status, 404);
+
+  const keepSid = await newSession("plain");
+  const keep = await upload(keepSid, "keep.png", png(2, 2), "image/png");
+  const ks = await ws(keepSid);
+  ks.send(JSON.stringify({ type: "prompt", attachments: [keep.json.id] }));
+  await ks.until((m) => m.type === "prompt_done");
+  const noDel = await fetch(`${base}/api/sessions/${keepSid}/attachments/${keep.json.id}`, { method: "DELETE", headers: { origin: base, "x-hearth-csrf": "1" } });
+  assert.equal(noDel.status, 409);
+  ks.close();
+
+  const many = await ws(sid);
+  many.send(JSON.stringify({ type: "prompt", attachments: Array.from({ length: MAX_ATTACHMENTS + 1 }, () => "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee") }));
+  const manyErr = await many.until((m) => m.type === "error");
+  assert.match(manyErr.message, /at most/);
+  many.close();
+});
+
+test("a purged session does not keep an upload that finishes afterwards", async () => {
+  const sid = await newSession("plain");
+  const body = png(8, 8);
+  const port = Number(new URL(base).port);
+  const done = new Promise((resolve, reject) => {
+    const req = request({ hostname: "127.0.0.1", port, path: `/api/sessions/${sid}/attachments?name=late.png`, method: "POST",
+      headers: { origin: base, "x-hearth-csrf": "1", "content-type": "image/png", "content-length": String(body.length) } }, (res) => {
+      const chunks = []; res.on("data", (c) => chunks.push(c)); res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
+    });
+    req.on("error", reject);
+    req.write(body.subarray(0, 8));
+    setTimeout(async () => {
+      await fetch(`${base}/api/sessions/${sid}?purge=1`, { method: "DELETE", headers: { origin: base, "x-hearth-csrf": "1" } });
+      req.end(body.subarray(8));
+    }, 80);
+  });
+  const r = await done;
+  assert.equal(r.status, 404);
+  const sessionDir = h.store.dir("me", sid);
+  assert.equal(existsSync(sessionDir), false);
 });
 
 test("queued attachment prompts keep their files and map when they run", async () => {

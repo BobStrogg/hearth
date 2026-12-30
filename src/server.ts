@@ -16,7 +16,7 @@ import { pidFile } from "./service.js";
 import { cmpVer, latestRelease, plan, type Release, spawnUpdater } from "./update.js";
 import { VERSION } from "./version.js";
 import { checkFolder, LiveSession, within } from "./session.js";
-import { AttachError, MAX_FILE_BYTES, attachmentStat, clientPromptBlocks, saveAttachment, sniffImage } from "./attachments.js";
+import { AttachError, MAX_FILE_BYTES, attachmentStat, clientPromptBlocks, deletePendingAttachment, markPromptAttachmentsUsed, saveAttachment, sniffImage } from "./attachments.js";
 import { Files, FilesError, readError } from "./files.js";
 import { MAX_AUDIO_BYTES, Voice, VoiceError } from "./voice.js";
 import { DEFAULT_PUSH_HOSTS, endpointOk, Push, replyTail, snippet, validSubscription } from "./push.js";
@@ -638,10 +638,20 @@ export class Hearth {
       if (Number.isFinite(len) && len > MAX_FILE_BYTES) { q.resume(); s.setHeader("connection", "close"); return this.send(s, 413, { error: `files can be at most ${Math.round(MAX_FILE_BYTES / (1024 * 1024))} MB` }); }
       const buf = await this.rawBody(q, MAX_FILE_BYTES);
       if (!buf) return this.send(s, 413, { error: `files can be at most ${Math.round(MAX_FILE_BYTES / (1024 * 1024))} MB` });
+      const still = this.store.get(m.owner, m.id);
+      if (!still || still.owner !== m.owner || !existsSync(join(dir, "meta.json"))) return this.send(s, 404, { error: "not found" });
       const name = url.searchParams.get("name") || "file";
       const hinted = String(q.headers["content-type"] ?? "").split(";")[0].trim();
       const meta = saveAttachment(dir, name, buf, hinted || undefined);
+      if (!this.store.get(m.owner, m.id) || !existsSync(join(dir, "meta.json"))) {
+        rmSync(dir, { recursive: true, force: true });
+        return this.send(s, 404, { error: "not found" });
+      }
       return this.send(s, 201, meta);
+    }
+    if (q.method === "DELETE" && id) {
+      deletePendingAttachment(dir, id);
+      return this.send(s, 200, { ok: true });
     }
     if (q.method === "GET" && id) {
       const { meta, path } = attachmentStat(dir, id);
@@ -768,8 +778,10 @@ export class Hearth {
       try { msg = JSON.parse(String(raw)); } catch { return; }
       try {
         if (msg.type === "prompt") {
-          const content = clientPromptBlocks(msg, this.store.dir(l.meta.owner, l.meta.id));
+          const dir = this.store.dir(l.meta.owner, l.meta.id);
+          const content = clientPromptBlocks(msg, dir);
           const r = l.submit(content);
+          markPromptAttachmentsUsed(content, dir);
           if (r.queued) send({ type: "queued" });
         } else if (msg.type === "cancel") await l.cancel();
         else if (msg.type === "queue_edit" && typeof msg.id === "string") l.queue.edit(msg.id, String(msg.text ?? ""));
