@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Chat markdown now renders GitHub-Flavored pipe tables as HTML tables, with column alignment, inline formatting
+  inside cells, and horizontal scrolling so wide tables stay inside the message on a phone.
 
 ## 0.10.0
 - Chat attachments. The composer can attach images and other files (picker, drag-and-drop, paste). Files upload over

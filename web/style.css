@@ -41,6 +41,13 @@ button:disabled { opacity:.5; }
 .msg.agent { align-self:flex-start; background:var(--card); border:1px solid var(--line); }
 .md p { margin:.3rem 0; } .md pre, pre { background:#0003; padding:.55rem; border-radius:8px; overflow:auto; font-size:.82rem; margin:.3rem 0; }
 code { font-family:ui-monospace, Menlo, monospace; font-size:.88em; }
+.md .tw { display:block; max-width:100%; overflow-x:auto; margin:.4rem 0; -webkit-overflow-scrolling:touch; }
+.md table { border-collapse:collapse; font-size:.9em; line-height:1.35; width:max-content; min-width:100%; }
+.md th, .md td { border:1px solid var(--line); padding:.3rem .55rem; text-align:left; vertical-align:top; }
+.md th { font-weight:600; background:#0002; }
+.md tbody tr:nth-child(even) td { background:#0001; }
+.md .ta-c { text-align:center; } .md .ta-r { text-align:right; }
+.md td code, .md th code { font-size:.85em; }
 .thought { color:var(--muted); font-size:.9rem; } .thought summary { cursor:pointer; }
 .tool { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:.45rem .7rem; font-size:.9rem; }
 .tool summary { cursor:pointer; } .tool summary.completed { color:var(--ok); } .tool summary.failed { color:var(--bad); } .tool summary.in_progress { color:var(--acc); }

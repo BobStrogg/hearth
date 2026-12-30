@@ -1,5 +1,6 @@
 // Tiny, safe markdown renderer: escapes all HTML first, then applies a small subset.
 // Images: renderMarkdown(src, { img(url) -> safe src | null }) turns ![alt](url) (and links to image files) into <img>.
+// Tables: GitHub-Flavored Markdown pipe tables (header + delimiter row, optional :--- / :---: / ---: alignment).
 (function () {
   const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const unesc = (s) => s.replace(/&(amp|lt|gt|quot|#39);/g, (_, n) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" }[n]));
@@ -26,10 +27,40 @@
     for (let n = 0; n < 4 && s.includes("\u0001"); n++) s = s.replace(/\u0001(\d+)\u0001/g, (_, i) => keep[+i]);
     return s;
   }
+  // Unescaped | present? Escaped \| and \\ stay in the cell text.
+  const hasPipe = (line) => {
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === "\\") { i++; continue; }
+      if (line[i] === "|") return true;
+    }
+    return false;
+  };
+  function splitRow(line) {
+    let s = String(line).trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|")) {
+      let bs = 0; for (let i = s.length - 2; i >= 0 && s[i] === "\\"; i--) bs++;
+      if (bs % 2 === 0) s = s.slice(0, -1);
+    }
+    const cells = []; let cur = "";
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === "\\" && i + 1 < s.length && (s[i + 1] === "|" || s[i + 1] === "\\")) { cur += s[i + 1]; i++; continue; }
+      if (s[i] === "|") { cells.push(cur.trim()); cur = ""; continue; }
+      cur += s[i];
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+  const isDelimCell = (c) => /^:?-+:?$/.test(c);
+  const alignOf = (c) => { const l = c.startsWith(":"), r = c.endsWith(":"); return l && r ? "c" : r ? "r" : ""; };
+  const isDelimRow = (line) => { if (!hasPipe(line)) return false; const cells = splitRow(line); return cells.length > 0 && cells.every(isDelimCell); };
+  const isTableStart = (lines, i) => i + 1 < lines.length && hasPipe(lines[i]) && isDelimRow(lines[i + 1]) && splitRow(lines[i]).length === splitRow(lines[i + 1]).length;
+  const interrupts = (line) => /^```/.test(line) || /^(#{1,4})\s+/.test(line) || /^\s*[-*]\s+/.test(line) || /^\s*\d+\.\s+/.test(line) || /^>\s?/.test(line);
   window.renderMarkdown = function (src, opts) {
     const out = []; const lines = src.replace(/\u0001/g, "").split("\n"); let i = 0; let list = null;
     const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
     const il = (x) => inline(x, opts);
+    const cell = (raw, tag, align) => `<${tag}${align ? ` class="ta-${align}"` : ""}>${il(esc(raw))}</${tag}>`;
     while (i < lines.length) {
       const l = lines[i];
       const fence = /^```(\S*)/.exec(l);
@@ -37,6 +68,20 @@
         closeList(); const buf = []; i++;
         while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
         i++; out.push(`<pre><code>${esc(buf.join("\n"))}</code></pre>`); continue;
+      }
+      if (isTableStart(lines, i)) {
+        closeList();
+        const heads = splitRow(l), aligns = splitRow(lines[i + 1]).map(alignOf); i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim() && !interrupts(lines[i])) {
+          const cells = splitRow(lines[i++]);
+          while (cells.length < heads.length) cells.push("");
+          rows.push(cells.slice(0, heads.length));
+        }
+        const thead = `<thead><tr>${heads.map((h, n) => cell(h, "th", aligns[n])).join("")}</tr></thead>`;
+        const tbody = rows.length ? `<tbody>${rows.map((r) => `<tr>${r.map((c, n) => cell(c, "td", aligns[n])).join("")}</tr>`).join("")}</tbody>` : "";
+        out.push(`<div class="tw"><table>${thead}${tbody}</table></div>`);
+        continue;
       }
       const e = esc(l);
       let m;
