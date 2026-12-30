@@ -12,7 +12,9 @@ Cursor and Devin.
 - **Import existing sessions.** List the sessions an agent already has and continue one in Hearth
   (`session/list` → `session/load` / `session/resume`, with a read-only file fallback for Claude Code and Codex).
 - **Phone-first chat UI.** Streaming markdown, inline images (from agent messages, tool results and markdown; tap to
-  enlarge), tool-call cards, diffs, plans, approve/deny buttons, stop and rename. It also works as a PWA.
+  enlarge), tool-call cards, diffs, plans, approve/deny buttons, stop and rename. Attach images and other files from
+  the composer (picker, drag-and-drop, or paste); they are sent as ACP image, audio, embedded-resource or resource-link
+  blocks according to the agent's prompt capabilities. It also works as a PWA.
 - **Prompt queue.** Send while the agent is busy and the prompt waits in a per-session queue on the machine
   (`sessions/<id>/queue.json`, up to 10 prompts), shown above the composer on every device. Whenever the agent is idle
   the next one runs by itself, in order: after a turn ends (including a Stop), after the agent restarts, when Hearth
@@ -182,7 +184,8 @@ the picker when one of these is what it would start anyway. Hearth never reads G
   against your team's keys and the app's AUD) or another verifiable scheme on shared machines.
 - **Requests:** Host and Origin must match `HEARTH_ALLOWED_ORIGINS`. State-changing requests also need `X-Hearth-CSRF: 1`.
   WebSockets check Origin. A strict CSP is set, with no third-party scripts. Images from the session folder are served
-  only through an authenticated endpoint that restricts to image types inside that folder.
+  only through an authenticated endpoint that restricts to image types inside that folder. Chat attachments are stored
+  in the session's data folder and served only to that session's owner.
 - **Files:** the file browser only sees `HEARTH_FILES_ROOT` (real paths are checked, so `..` and symlinks can't leave
   it). Downloads are always sent as attachments with a sandbox CSP, never rendered on Hearth's origin. Uploads need the
   CSRF header and write through a hidden temp file that is renamed into place; an existing file is only replaced

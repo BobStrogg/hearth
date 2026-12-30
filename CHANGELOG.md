@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- Chat attachments. The composer can attach images and other files (picker, drag-and-drop, paste). Files upload over
+  HTTP, then the prompt names them; Hearth maps each one to an ACP `image` / `audio` block when the agent advertised
+  that capability, otherwise an embedded `resource` (`embeddedContext`) or a `resource_link`. History shows images
+  inline and other files as chips, including after a reload. Limits: 10 files per message, 10 MB per image, 16 MB per
+  other file, 24 MB total.
 
 ## 0.9.3
 - Terminals on phones and tablets: a one-finger drag now scrolls the terminal (its scrollback in a shell; wheel or

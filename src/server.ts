@@ -16,6 +16,7 @@ import { pidFile } from "./service.js";
 import { cmpVer, latestRelease, plan, type Release, spawnUpdater } from "./update.js";
 import { VERSION } from "./version.js";
 import { checkFolder, LiveSession, within } from "./session.js";
+import { AttachError, MAX_FILE_BYTES, attachmentStat, clientPromptBlocks, saveAttachment, sniffImage } from "./attachments.js";
 import { Files, FilesError, readError } from "./files.js";
 import { MAX_AUDIO_BYTES, Voice, VoiceError } from "./voice.js";
 import { DEFAULT_PUSH_HOSTS, endpointOk, Push, replyTail, snippet, validSubscription } from "./push.js";
@@ -124,18 +125,7 @@ const SEC_HEADERS = {
 /** Image types the session-file endpoint will serve (by extension, confirmed by magic bytes). */
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif", ".svg": "image/svg+xml" };
 const MAX_IMAGE_BYTES = 30 * 1024 * 1024;
-export function sniffImage(b: Buffer, type: string): boolean {
-  const at = (off: number, s: string) => b.subarray(off, off + s.length).toString("latin1") === s;
-  switch (type) {
-    case "image/png": return at(0, "\x89PNG\r\n\x1a\n");
-    case "image/jpeg": return b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
-    case "image/gif": return at(0, "GIF87a") || at(0, "GIF89a");
-    case "image/webp": return at(0, "RIFF") && at(8, "WEBP");
-    case "image/avif": return at(4, "ftyp") && ["avif", "avis", "mif1", "msf1"].some((x) => at(8, x));
-    case "image/svg+xml": { const head = b.subarray(0, 4096).toString("utf8"); return !head.includes("\0") && /<svg[\s>]/i.test(head); }
-    default: return false;
-  }
-}
+export { sniffImage };
 
 export class Hearth {
   store: Store; auth: Auth; agents: AgentDef[];
@@ -473,6 +463,16 @@ export class Hearth {
       if (!m || m.owner !== who) return this.send(s, 404, { error: "not found" });
       return this.sessionImage(s, m, url.searchParams.get("path") ?? "");
     }
+    const am = /^\/api\/sessions\/([a-f0-9-]{36})\/attachments(?:\/([a-f0-9-]{36}))?$/.exec(url.pathname);
+    if (am) {
+      const m = this.live.get(am[1])?.meta.owner === who ? this.live.get(am[1])!.meta : this.store.get(who, am[1]);
+      if (!m || m.owner !== who) return this.send(s, 404, { error: "not found" });
+      try { return await this.sessionAttachments(q, s, url, m, am[2]); }
+      catch (e) {
+        if (e instanceof AttachError) return this.send(s, e.status, { error: e.message });
+        throw e;
+      }
+    }
     const sm = /^\/api\/sessions\/([a-f0-9-]{36})(\/resume)?$/.exec(url.pathname);
     if (sm) {
       const m = this.live.get(sm[1])?.meta.owner === who ? this.live.get(sm[1])!.meta : this.store.get(who, sm[1]);
@@ -630,6 +630,38 @@ export class Hearth {
     return over ? null : Buffer.concat(chunks);
   }
 
+  /** Upload a chat attachment (POST) or serve one back for history (GET /:id). */
+  private async sessionAttachments(q: IncomingMessage, s: ServerResponse, url: URL, m: SessionMeta, id?: string) {
+    const dir = this.store.dir(m.owner, m.id);
+    if (q.method === "POST" && !id) {
+      const len = Number(q.headers["content-length"] ?? NaN);
+      if (Number.isFinite(len) && len > MAX_FILE_BYTES) { q.resume(); s.setHeader("connection", "close"); return this.send(s, 413, { error: `files can be at most ${Math.round(MAX_FILE_BYTES / (1024 * 1024))} MB` }); }
+      const buf = await this.rawBody(q, MAX_FILE_BYTES);
+      if (!buf) return this.send(s, 413, { error: `files can be at most ${Math.round(MAX_FILE_BYTES / (1024 * 1024))} MB` });
+      const name = url.searchParams.get("name") || "file";
+      const hinted = String(q.headers["content-type"] ?? "").split(";")[0].trim();
+      const meta = saveAttachment(dir, name, buf, hinted || undefined);
+      return this.send(s, 201, meta);
+    }
+    if (q.method === "GET" && id) {
+      const { meta, path } = attachmentStat(dir, id);
+      const buf = readFileSync(path);
+      const image = meta.kind === "image" && sniffImage(buf, meta.mimeType);
+      const disp = image ? "inline" : "attachment";
+      s.writeHead(200, { ...SEC_HEADERS, "content-type": image ? meta.mimeType : "application/octet-stream", "content-length": String(buf.length),
+        "cache-control": "private, max-age=300", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        "cross-origin-resource-policy": "same-origin",
+        "content-disposition": `${disp}; filename="${meta.name.replace(/[^\w.-]/g, "_")}"` });
+      s.end(buf);
+      return;
+    }
+    if (q.method === "GET" && !id) {
+      // unused: listing isn't needed by the UI
+      return this.send(s, 405, { error: "method not allowed" });
+    }
+    return this.send(s, 405, { error: "method not allowed" });
+  }
+
   /**
    * An image file referenced by the agent (file:// uri, absolute or session-relative path). Only image types, only
    * inside the session's folder (symlinks resolved), content checked by magic bytes, size-capped. Served sandboxed so
@@ -713,7 +745,7 @@ export class Hearth {
     const rawItems = page.items;
     const items = dedupeFanout(rawItems);
     const last = rawItems.at(-1)?.seq ?? since;
-    send({ type: "replay", items, hasMore: page.hasMore, firstSeq: rawItems[0]?.seq ?? null, agent: l.meta.agentId, cwd: l.meta.cwd, loadSession: !!l.caps?.agentCapabilities?.loadSession });
+    send({ type: "replay", items, hasMore: page.hasMore, firstSeq: rawItems[0]?.seq ?? null, agent: l.meta.agentId, cwd: l.meta.cwd, loadSession: !!l.caps?.agentCapabilities?.loadSession, promptCapabilities: l.caps?.agentCapabilities?.promptCapabilities ?? null });
     send({ type: "state", state: l.meta.state, title: l.meta.title });
     send({ type: "settings", options: l.options });
     send({ type: "queue", ...l.queue.view() });
@@ -732,13 +764,12 @@ export class Hearth {
     };
     ws.on("close", () => { clearInterval(ping); l.listeners.delete(listener); setVisible(false); });
     ws.on("message", async (raw) => {
-      let msg: { type?: string; content?: unknown; id?: string; optionId?: string | null; text?: string; modeId?: string; configId?: string; value?: unknown; before?: unknown; to?: unknown };
+      let msg: { type?: string; content?: unknown; attachments?: unknown; id?: string; optionId?: string | null; text?: string; modeId?: string; configId?: string; value?: unknown; before?: unknown; to?: unknown };
       try { msg = JSON.parse(String(raw)); } catch { return; }
       try {
         if (msg.type === "prompt") {
-          const content = Array.isArray(msg.content) ? msg.content : [{ type: "text", text: String(msg.text ?? "") }];
-          if (!content.every((c) => c && typeof c === "object" && typeof (c as { type?: unknown }).type === "string")) throw new Error("bad prompt content");
-          const r = l.submit(content as never);
+          const content = clientPromptBlocks(msg, this.store.dir(l.meta.owner, l.meta.id));
+          const r = l.submit(content);
           if (r.queued) send({ type: "queued" });
         } else if (msg.type === "cancel") await l.cancel();
         else if (msg.type === "queue_edit" && typeof msg.id === "string") l.queue.edit(msg.id, String(msg.text ?? ""));
